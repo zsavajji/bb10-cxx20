@@ -38,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <sys/syspage.h>
 #include <typeinfo>
 #include <unordered_map>
 #include <variant>
@@ -206,7 +207,8 @@ int main()
     signaller.join();
     auto waited = std::chrono::steady_clock::now() - start;
     check("condition_variable + chrono", flag && waited >= std::chrono::milliseconds(15));
-    check("hardware_concurrency", std::thread::hardware_concurrency() >= 1);
+    // The number of cores the kernel runs, which the phone's libc has to report (sysconf).
+    check("hardware_concurrency", std::thread::hardware_concurrency() == _syspage_ptr->num_cpu);
     std::once_flag once;
     int calls = 0;
     for (int i = 0; i < 3; ++i)

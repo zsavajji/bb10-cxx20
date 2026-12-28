@@ -10,7 +10,15 @@
 # define _HAS_GENERIC_TEMPLATES	0
 #endif
 
-#include_next <math.h>
+/* The SDK's <math.h> pushes the structure packing (<_pack64.h>) and never
+ * pops it. Harmless to layouts, since what it pushes is the default, but a
+ * program's own #pragma pack(pop) would then take this entry, not its own. */
+#ifndef _MATH
+# include_next <math.h>
+# include <_packpop.h>
+#else
+# include_next <math.h>
+#endif
 
 #if defined(__cplusplus)
 # undef cos

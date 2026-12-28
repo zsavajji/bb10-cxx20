@@ -2,12 +2,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <syslog.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <bb10-cxx20/pthread.h>
 
 static int failures;
 
@@ -16,6 +20,21 @@ static void check(const char *name, int ok)
     printf("%-28s %s\n", name, ok ? "ok" : "FAIL");
     if (!ok)
         ++failures;
+}
+
+/* The address of a local variable is inside the stack pthread_getattr_np() reports. */
+static void *on_own_stack(void *unused)
+{
+    char local;
+    pthread_attr_t attr;
+    void *lowest = NULL;
+    size_t size = 0;
+    (void)unused;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0)
+        return NULL;
+    pthread_attr_getstack(&attr, &lowest, &size);
+    pthread_attr_destroy(&attr);
+    return &local >= (char *)lowest && &local < (char *)lowest + size ? &failures : NULL;
 }
 
 int main(void)
@@ -95,6 +114,30 @@ int main(void)
     check("madvise DONTNEED", madvise(pages, length, MADV_DONTNEED) == 0
             && ((unsigned char *)pages)[length - 1] == 0x5a);
     munmap(pages, length);
+
+    /* The driver compiles for NEON, so every phone has to report it. */
+    check("getauxval", (getauxval(AT_HWCAP) & HWCAP_NEON) && getauxval(AT_HWCAP2) == 0);
+
+    pthread_t thread;
+    void *inside = NULL;
+    check("pthread_getattr_np", on_own_stack(NULL) != NULL);
+    check("pthread_getattr_np, a thread", pthread_create(&thread, NULL, on_own_stack, NULL) == 0
+            && pthread_join(thread, &inside) == 0 && inside != NULL);
+
+    /* A key this thread has no room for yet, then one it has set. */
+    pthread_key_t key;
+    pthread_key_create(&key, NULL);
+    int unset = bb10_getspecific(key) == NULL;
+    pthread_setspecific(key, &failures);
+    check("bb10_getspecific", unset && bb10_getspecific(key) == &failures
+            && bb10_getspecific(key) == pthread_getspecific(key));
+    pthread_key_delete(key);
+
+    /* Where the message goes is the system's business; the call returns. */
+    openlog("bb10-cxx20-tests", LOG_PID, LOG_USER);
+    syslog(LOG_DEBUG, "syslog() from %s", "tests/libc.c");
+    closelog();
+    check("syslog", 1);
 
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

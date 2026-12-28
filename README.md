@@ -155,6 +155,69 @@ wrong on BB10 either way and has to `memset()` them; code that calls
 `posix_madvise()` itself still pays for the call. To release memory, map over
 the range again (`mmap` with `MAP_FIXED`).
 
+### Porting from Linux
+
+What code written for Linux expects and BB10 lacks or does another way.
+
+**Structure packing.** The driver defines `__PRAGMA_PACK_PUSH_POP__`, as
+QNX's GCC does. The SDK's `<_pack64.h>`, which 85 of its headers include,
+pushes the packing only if that name is defined and otherwise sets it to 8;
+and `<math.h>` includes it without ever including `<_packpop.h>`. Up to
+v19.1.7-7 the driver did not define the name, so in a file that included
+`<math.h>` or `<cmath>`, every structure after it was packed to 8: a member
+with `alignas(16)` or more sat at offset 8 and its structure was aligned to 8,
+while a file without `<math.h>` gave the same type its proper layout. (A WPE
+WebKit port found 175 classes laid out differently in different files, and
+its processes crashed at their start.) Only types with a member aligned to
+more than 8 bytes are affected, and for those **objects built by v19.1.7-7 or
+older do not match objects built now**: build everything again. The
+runtimes have no such type (the three static libraries hold the same code as
+before).
+
+**`__clear_cache()`** (`__builtin___clear_cache`), which a JIT calls after it
+writes code, works: it is `msync(start, length, MS_INVALIDATE_ICACHE)`.
+(compiler-rt's, in the image's builtins, aborts.)
+
+**`getauxval(AT_HWCAP)`** (`<sys/auxv.h>`) answers with Linux's ARM bits
+(`HWCAP_NEON`, `HWCAP_VFPv3`, `HWCAP_IDIVA`, ...) from the kernel's system
+page. Use it wherever a library would otherwise find NEON by running an
+instruction and catching `SIGILL`: a BB10 thread that caught a `SIGILL`
+cannot use the FPU afterwards, and the process dies. OpenSSL takes it with
+`-DOSSL_IMPLEMENT_GETAUXVAL -include sys/auxv.h` in its `CFLAGS`. A library
+that reads `/proc/self/auxv` or asks `__linux__` first (pixman) still needs a
+patch, which can call it.
+
+**`pthread_getattr_np()`** gives the stack of a running thread, which garbage
+collectors ask for: `pthread_attr_getstack()` on its result is the lowest
+address and the size.
+
+**`bb10_getspecific()`** (`<bb10-cxx20/pthread.h>`) is `pthread_getspecific()`
+inline. libc's takes two calls; a WPE WebKit port measured Speedometer 1.8 %
+faster with its allocator's and its thread objects' reads done this way.
+
+**Headers the SDK lacks:** `<syslog.h>` (the functions are in libc) and C11's
+`<uchar.h>` (`char16_t` and `char32_t` only; libc has no `mbrtoc16()` family).
+The SDK's `<libintl.h>` defines `printf`, `snprintf` and the rest of the family as
+macros for `libintl_printf()` and so on; in C++, where they also rename `std::printf` and
+any member function called `printf`, they are removed.
+
+**`-ldl`, `-lpthread`, `-lrt`, `-latomic`** link: they are empty libraries,
+since libc and `libbb10-cxx20-rt.a` have those functions.
+
+Behaviour that two WPE WebKit ports for BB10 ran into, as they report it (not
+checked here):
+
+- `sched_yield()` lets only threads of the same priority run, so a spin lock
+  that yields can hang against a thread of lower priority.
+- `socketpair()` rejects `SOCK_SEQPACKET`.
+- A process with threads should start children with `posix_spawn()`, not
+  `fork()`.
+- Threads start with flush-to-zero set in FPSCR: denormal numbers become 0
+  until the thread clears bit 24.
+- libm's `fmod()` is slow: about 600 ns on a Passport.
+- Built with this toolchain, WebKit was as fast with `-O2` as with `-O3`, and
+  ThinLTO over all of it linked and ran but gained nothing.
+
 ### Static or shared C++ runtime
 
 - **Static (default).** libc++, libc++abi and libunwind go into the program,
@@ -187,9 +250,10 @@ the two over a process boundary or a C interface.
 | `lib/libc++.a`, `libc++abi.a`, `libunwind.a` | The static runtime, hermetic. |
 | `lib/libc++_shared.so.1` | The shared runtime. |
 | `lib/libclang_rt.profile.a` | compiler-rt's profile runtime, for [PGO](#profile-guided-optimisation). |
-| `lib/libbb10-cxx20-rt.a` | What BB10 lacks and every program may need: emulated TLS (`thread_local`, `src-rt/emutls.c`) and compiler-rt's atomic libcalls, `__dso_handle`, and libc functions QNX 6.6 lacks: `aligned_alloc`, `vasprintf`/`asprintf`, `getline`/`getdelim`, `memmem`, `memrchr`, `strchrnul`, `mkostemp`, `pipe2`, `dup3`, `madvise` (over `posix_madvise`; [`MADV_DONTNEED` does nothing](#madv_dontneed)), `malloc_usable_size` (over `_msize`), `wcsnlen`, `mbsnrtowcs`, `wcsnrtombs`. |
+| `lib/libbb10-cxx20-rt.a` | What BB10 lacks and every program may need: emulated TLS (`thread_local`, `src-rt/emutls.c`) and compiler-rt's atomic libcalls, `__dso_handle`, and libc functions QNX 6.6 lacks: `aligned_alloc`, `vasprintf`/`asprintf`, `getline`/`getdelim`, `memmem`, `memrchr`, `strchrnul`, `mkostemp`, `pipe2`, `dup3`, `madvise` (over `posix_madvise`; [`MADV_DONTNEED` does nothing](#madv_dontneed)), `malloc_usable_size` (over `_msize`), `wcsnlen`, `mbsnrtowcs`, `wcsnrtombs`; and `__clear_cache`, `getauxval` and `pthread_getattr_np` ([Porting from Linux](#porting-from-linux)). |
+| `lib/libdl.a`, `libpthread.a`, `librt.a`, `libatomic.a` | Empty, for build systems that name them. |
 | `include/c++/v1` | libc++'s headers. |
-| `include/bb10-compat` | Small wrappers over SDK headers that libc++ trips on (below). |
+| `include/bb10-compat` | Small wrappers over SDK headers that libc++ or ported code trips on (below), and the headers the SDK lacks. |
 | `share/bb10-cxx20.cmake` | CMake toolchain file. |
 | `share/bb10-exidx.ld` | A linker script fragment (below). |
 | `tests/` | The test programs, built (in the image and the tarball). |
@@ -217,7 +281,10 @@ in this repository:
   survives clang's `<stdbool.h>` coming first in C++. `<stdlib.h>`,
   `<string.h>`, `<stdio.h>`, `<wchar.h>`, `<unistd.h>`, `<malloc.h>` and
   `<sys/mman.h>` declare the functions `libbb10-cxx20-rt.a` adds (and `MADV_*`, as QNX 7
-  has them). All of these, and the SDK's headers, are searched after the
+  has them), and so do `<pthread.h>` and `<sys/auxv.h>`. `<syslog.h>` and
+  `<uchar.h>` are new, `<libintl.h>` loses its `printf` macros in C++, and
+  `<math.h>` pops the structure packing it pushes
+  ([Porting from Linux](#porting-from-linux)). All of these, and the SDK's headers, are searched after the
   program's own `-I` and `-isystem` directories, so a library it brings
   (a newer ICU than the SDK's, say) takes precedence. `<strings.h>` is fixed for C++, and
   `<langinfo.h>` is a stub. `-D_HAS_C9X=1` shows the SDK's C99 math
@@ -266,15 +333,18 @@ table is outside `PT_ARM_EXIDX`:
 
 | Test | Checks |
 |---|---|
-| `headers.c`, `headers.cpp` | the SDK's C and POSIX headers compile, twice over (include guards), in C and C++ (compile only) |
+| `headers.c`, `headers.cpp` | the SDK's C and POSIX headers compile, twice over (include guards), in C and C++; after them a member aligned to 16 is at offset 16, inside a `<_pack64.h>` region too; a member function called `printf` survives `<libintl.h>` (compile only) |
+| `pack.c` | a program's `#pragma pack(push)` and `(pop)` around `<math.h>` pair up, in C and C++ (compile only) |
 | `include-order.c` | a program's `-isystem` directory comes before the SDK's headers (compile only) |
-| `libc` | the libc functions `libbb10-cxx20-rt.a` adds |
+| `libc` | the libc functions `libbb10-cxx20-rt.a` adds; `getauxval` reports NEON, `pthread_getattr_np` a stack that holds a local variable (main thread and another), `bb10_getspecific` what `pthread_getspecific` returns, `syslog` returns |
+| `jit` | `__clear_cache`: code written to memory and rewritten in place 20000 times, in ARM and in Thumb mode, runs as last written |
 | `cxx20` | concepts, `<=>`, `std::span`, `<bit>`, ranges, `<numbers>`, `<charconv>`, `<format>`, `source_location`, containers, `variant`/`optional`, RTTI, exceptions (nested too), `std::thread`, atomics (64-bit too), `thread_local`, mutexes, `condition_variable`, `jthread`/`stop_token`, `latch`/`barrier`/`semaphore`, `atomic::wait`, `call_once`, iostreams, `<regex>`, `<filesystem>` |
 | `cxx20-shared` | the same, with `-shared-libc++` |
 | `exceptions` | throw and catch, each step named before it runs: in one function, through 6 frames with cleanups, a destructor while unwinding, `std::out_of_range` from libc++, rethrow, `exception_ptr` |
+| `exceptions-thumb` | the same, compiled with `-mthumb` (the runtimes are ARM code) |
 | `exceptions-z`, `exceptions-z-shared` | the same, linked with `-lz` (an SDK library that exports libgcc's unwinder), with the static runtime and with `-shared-libc++` |
 | `modules` + `libshape.so` | with `-shared-libc++`: virtual calls, RTTI, an exception thrown in a library and caught in the program by its base class, `thread_local` across the boundary |
-| `dlopen` + `plugin.so` | a C program loads a C++ plugin with the static runtime, which uses exceptions inside. `dlclose()` runs the plugin's static destructors |
+| `dlopen` + `plugin.so` | a C program loads a C++ plugin with the static runtime, which uses exceptions inside. `dlclose()` runs the plugin's static destructors. Linked with `-ldl -lpthread -lrt -latomic` |
 | `tlsbench` | `thread_local`: ns per access in the main thread and in two threads, against a global; per-thread values, alignment 16, a constructor and a destructor, 100 variables (the thread's array grows), 80 threads that exit, destructors run before the thread's variables are freed |
 | `modules-lto` | `-flto`: the `modules` test with the static runtime and its library as an archive of bitcode objects, indexed by the armnto `ar` |
 | `tlsbench-lto` | `-flto=thin`: `tlsbench` (emulated TLS in code the linker plugin generates) |
@@ -295,6 +365,12 @@ files on the shared storage may not get.)
 
 Each test prints one line per check and ends with `all passed` or `FAILED`.
 
+`Operation not permitted` instead of a test's output is not the test: it is
+BB10's pathtrust. An i-node it has refused once stays refused until the
+phone restarts, also for a new file that gets the same i-node, so a freshly
+copied program can be refused before it has ever run. Copy that file again
+(`cp jit jit2 && ./jit2`), or restart the phone.
+
 ### Status
 
 Everything builds and links. The checks above pass: every import is found on
@@ -311,6 +387,16 @@ PC-relative on QNX.
 `cmake-test`, `pgo`, `libc`'s `MADV_DONTNEED` check), passes on a Passport
 (OS 10.3.3, 2026-11-27, run as root over SSH). There too, a program built with
 `-fprofile-generate` wrote its profile at exit, and `-fprofile-use` took it.
+
+**v19.1.7-8's tests pass on a Passport** (OS 10.3.3, 2026-12-28, as root over
+SSH): `jit`, `exceptions-thumb`, the new checks in `libc` (`getauxval`,
+`pthread_getattr_np`, `bb10_getspecific`, `syslog`), `cxx20`'s
+`hardware_concurrency`, which now has to equal the kernel's count of cores
+(`_syspage_ptr->num_cpu`), and all the older ones. In `jit`, code rewritten
+without `__clear_cache` ran as it was before in 39842 of 40000 tries; with
+it, never. Not in one run, though: a few files of each fresh copy answered
+`Operation not permitted` (see below), so each test passed in at least one
+of three copies.
 
 `tlsbench` passes on a phone (OS 10.3.3, 2026-11-16, run as a plain
 executable): 33 ns per `thread_local` access, against 66 ns with compiler-rt's

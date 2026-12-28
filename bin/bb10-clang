@@ -60,6 +60,13 @@ def compile_flags(args):
              "-Wno-pragma-pack", "-Wno-unused-command-line-argument", "-fstack-protector",
              "-D__ARM__", "-D__QNX__", "-D__QNXNTO__", "-D__unix__", "-D__unix",
              "-D__LITTLEENDIAN__", "-D_QNX_SOURCE", "-nostdinc",
+             # GCC's name for "#pragma pack(push) and (pop) work". Without it the
+             # SDK's <_pack64.h> sets pack(8) instead of pushing, and <math.h>,
+             # which never pops, left every later struct in the file packed to 8:
+             # an alignas(16) member sat at offset 8, in files that include
+             # <math.h> first only. (-Wno-pragma-pack above: clang warns about
+             # any header that changes the packing, which is what these are for.)
+             "-D__PRAGMA_PACK_PUSH_POP__=1",
              # The SDK's C99 declarations (fpclassify, FP_NAN, ...), which its
              # headers otherwise show only to a compiler that defines _C99.
              "-D_HAS_C9X=1"]

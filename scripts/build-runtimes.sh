@@ -87,8 +87,9 @@ fi
 
 # libbb10-cxx20-rt.a: the atomic libcalls from compiler-rt, and from src-rt/
 # emulated TLS (thread_local: src-rt/emutls.c, written for QNX, instead of
-# compiler-rt's emutls.c), __dso_handle, and the C11 and POSIX 2008 functions
-# libc++ needs that BB10's libc lacks.
+# compiler-rt's emutls.c), __dso_handle, the C11 and POSIX 2008 functions
+# libc++ needs that BB10's libc lacks, and __clear_cache(), getauxval() and
+# pthread_getattr_np() (src-rt/qnx.c).
 rm -rf "$BUILD" && mkdir -p "$BUILD/rt"
 BB10_CXX20_NOSTDLIB=1 "$CC" -O2 -c "$SRC/compiler-rt/lib/builtins/atomic.c" \
     -o "$BUILD/rt/atomic.o" -Wno-everything
@@ -97,6 +98,13 @@ for f in "$HERE"/src-rt/*.c; do
 done
 rm -f "$PREFIX/lib/libbb10-cxx20-rt.a"
 /opt/bb10-toolchain/bin/arm-unknown-nto-qnx6.5.0eabi-ar rcs "$PREFIX/lib/libbb10-cxx20-rt.a" "$BUILD"/rt/*.o
+# Empty libdl.a, libpthread.a, librt.a and libatomic.a: on BB10 their functions
+# are in libc (atomics in the library above), and build systems written for
+# Linux name them anyway (-ldl in a .pc file, say).
+for lib in dl pthread rt atomic; do
+    rm -f "$PREFIX/lib/lib$lib.a"
+    /opt/bb10-toolchain/bin/arm-unknown-nto-qnx6.5.0eabi-ar rcs "$PREFIX/lib/lib$lib.a"
+done
 
 if command -v ninja >/dev/null; then GEN=Ninja; else GEN="Unix Makefiles"; fi
 runtimes() { # BUILD_DIR INSTALL_PREFIX CMAKE_OPTIONS...
